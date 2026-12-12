@@ -286,25 +286,95 @@ fn start_sidecar(
 fn create_core_process_socket(
     socket_path: &str,
 ) -> Result<(SocketSender, EventSocket), CoreProcessCreationError> {
-    let max_tries = 20;
-    let mut tries = 0;
+    /*
+     * Fork: every step is logged (the upstream loop logged failures at debug only, so a
+     * Windows user's log showed nothing between start_sidecar and hopp_core giving up), each
+     * try is bounded by a timeout, and on Windows we wait for hopp_core to publish its port
+     * file instead of guessing the port from a hash.
+     */
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
+    let started = std::time::Instant::now();
+    let mut attempt = 0u32;
+    let mut waited_for_file = 0u32;
     loop {
-        match socket_lib::connect(socket_path) {
-            Ok(pair) => return Ok(pair),
-            Err(_) => {
-                log::debug!("create_core_process_socket: Failed to connect, retrying in 1 second");
-                std::thread::sleep(std::time::Duration::from_secs(1));
+        #[cfg(windows)]
+        if !std::path::Path::new(socket_path).exists() && started.elapsed() < DEADLINE {
+            if waited_for_file % 10 == 0 {
+                log::info!(
+                    "create_core_process_socket: waiting for hopp_core to publish its port ({:.1}s)",
+                    started.elapsed().as_secs_f32()
+                );
+            }
+            waited_for_file += 1;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        attempt += 1;
+        let t = std::time::Instant::now();
+        match socket_lib::connect_timeout(socket_path, std::time::Duration::from_secs(3)) {
+            Ok(pair) => {
+                log::info!(
+                    "create_core_process_socket: connected on attempt {attempt} after {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+                return Ok(pair);
+            }
+            Err(e) => {
+                log::warn!(
+                    "create_core_process_socket: attempt {attempt} failed after {:.1}s: {e} (kind {:?}, os error {:?})",
+                    t.elapsed().as_secs_f32(),
+                    e.kind(),
+                    e.raw_os_error()
+                );
             }
         }
-        tries += 1;
-        if tries >= max_tries {
+        if started.elapsed() >= DEADLINE {
             log::error!(
-                "create_core_process_socket: Failed to create socket after {max_tries} tries"
+                "create_core_process_socket: gave up after {attempt} attempts in {:.1}s (port file present: {})",
+                started.elapsed().as_secs_f32(),
+                std::path::Path::new(socket_path).exists()
             );
-            break;
+            let _ = waited_for_file;
+            loopback_self_test();
+            return Err(CoreProcessCreationError::SocketCreationFailed);
         }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    Err(CoreProcessCreationError::SocketCreationFailed)
+}
+
+/// Fork diagnostics: can this very process talk to itself over 127.0.0.1? If not, something
+/// on the machine (antivirus / firewall) blocks loopback TCP for hopp.exe.
+fn loopback_self_test() {
+    use std::net::{TcpListener, TcpStream};
+    let t = std::time::Instant::now();
+    let result = (|| -> std::io::Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let _client = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(3),
+        )?;
+        listener.set_nonblocking(true)?;
+        for _ in 0..30 {
+            if listener.accept().is_ok() {
+                return Ok(port);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(std::io::Error::other("connected but never accepted"))
+    })();
+    match result {
+        Ok(port) => log::info!(
+            "loopback_self_test: OK (hopp.exe can talk to itself on 127.0.0.1:{port}, {:.1}s)",
+            t.elapsed().as_secs_f32()
+        ),
+        Err(e) => log::error!(
+            "loopback_self_test: FAILED after {:.1}s: {e} (kind {:?}, os error {:?}) - loopback TCP is blocked for hopp.exe",
+            t.elapsed().as_secs_f32(),
+            e.kind(),
+            e.raw_os_error()
+        ),
+    }
 }
 
 /// We send this in order to stop the core process from timing out.
@@ -328,14 +398,38 @@ async fn send_ping(sender: SocketSender) {
 pub fn create_core_process(
     app: &tauri::AppHandle,
 ) -> Result<(CoreProcess, SocketSender, EventSocket), CoreProcessCreationError> {
-    log::info!("create_core_process: Creating core process");
-    let tmp_dir = std::env::temp_dir();
-    let socket_name = format!("core-socket-{}", create_random_suffix());
-    let socket_path = format!("{}/{socket_name}", tmp_dir.display());
+    /* Fork: two rounds (a fresh hopp_core and socket each time) before giving up. */
+    let mut found = None;
+    for round in 1..=2 {
+        let socket_name = format!("core-socket-{}", create_random_suffix());
+        let socket_path = std::env::temp_dir()
+            .join(socket_name)
+            .to_string_lossy()
+            .into_owned();
+        log::info!(
+            "create_core_process: Creating core process (round {round}, socket {socket_path})"
+        );
 
-    let (rx, core_process) = start_sidecar(app, &socket_path);
-    tauri::async_runtime::spawn(show_stdout(rx, app.clone()));
-    let (sender, event_socket) = create_core_process_socket(&socket_path)?;
+        let (rx, core_process) = start_sidecar(app, &socket_path);
+        log::info!(
+            "create_core_process: hopp_core started (pid {})",
+            core_process.pid()
+        );
+        tauri::async_runtime::spawn(show_stdout(rx, app.clone()));
+        match create_core_process_socket(&socket_path) {
+            Ok((sender, event_socket)) => {
+                found = Some((core_process, sender, event_socket));
+                break;
+            }
+            Err(e) => {
+                log::error!("create_core_process: round {round} failed: {e:?}");
+                let _ = core_process.kill();
+            }
+        }
+    }
+    let Some((core_process, sender, event_socket)) = found else {
+        return Err(CoreProcessCreationError::SocketCreationFailed);
+    };
     let ping_sender = sender.clone();
     tauri::async_runtime::spawn(send_ping(ping_sender));
     Ok((
@@ -650,6 +744,39 @@ pub fn setup_tray_icon(
         });
     }
     Ok(())
+}
+
+/// Fork: tells the user, in a plain Windows message box, that Hopp could not start, instead
+/// of leaving hidden background processes and no window. Blocks until OK is pressed.
+pub fn show_fatal_start_error(text: &str) {
+    log::error!("fatal start error shown to the user: {text}");
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut std::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                utype: u32,
+            ) -> i32;
+        }
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let (t, c) = (wide(text), wide("Hopp could not start"));
+        /* MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST */
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                t.as_ptr(),
+                c.as_ptr(),
+                0x10 | 0x10000 | 0x40000,
+            );
+        }
+    }
 }
 
 /// Fork: brings the main window back on screen (un-minimised, bottom right of the primary

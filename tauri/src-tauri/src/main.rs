@@ -1547,6 +1547,8 @@ fn main() {
                 .level(LevelFilter::Warn)
                 .level_for("hopp", log_level)
                 .level_for("sentry_utils", log_level)
+                /* Fork: the core-socket handshake logs from socket_lib. */
+                .level_for("socket_lib", log_level)
                 .max_file_size(50 * 1024 * 1024) // We are emptying them on startup
                 .build(),
         )
@@ -1571,8 +1573,24 @@ fn main() {
                 }
             }
 
-            let (_core_process, sender, mut event_socket) =
-                create_core_process(app.handle()).expect("Failed to create core process");
+            let (_core_process, sender, mut event_socket) = match create_core_process(app.handle()) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    /*
+                     * Fork: upstream panicked here, leaving no window and no message. Send the
+                     * log first, then say what happened, then quit.
+                     */
+                    log::error!("setup: hopp_core could not be reached: {e:?}");
+                    hopp::log_upload::upload_now_blocking("core-connect-failed");
+                    hopp::show_fatal_start_error(
+                        "Hopp started its helper program (hopp_core) but could not connect to it on this \
+                         computer (127.0.0.1).\n\nThis usually means an antivirus or firewall blocks Hopp \
+                         from talking to itself. Allow hopp.exe and hopp_core.exe in it, then start Hopp \
+                         again.\n\nThe log has been sent to Chagai's server.",
+                    );
+                    std::process::exit(1);
+                }
+            };
 
             let core_events_rx = event_socket.take_events();
 

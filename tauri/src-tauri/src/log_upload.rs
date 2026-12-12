@@ -147,6 +147,15 @@ pub fn set_app_handle(app: AppHandle<Wry>) {
     }
 }
 
+/// Upload right now on the calling thread (for a fatal start error, just before quitting).
+pub fn upload_now_blocking(reason: &str) {
+    if enabled() {
+        if let Err(e) = upload_current(reason, true) {
+            log::warn!("log_upload: {reason} upload failed: {e}");
+        }
+    }
+}
+
 /// Ask for an upload now (non-blocking). `notify` shows the outcome as a system notification.
 pub fn send_now(reason: &str, notify: bool) -> bool {
     match TRIGGER.get().and_then(|t| t.lock().ok()) {

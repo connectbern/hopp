@@ -439,6 +439,32 @@ pub fn connect(socket_path: &str) -> Result<(SocketSender, EventSocket), std::io
     build_pair(stream)
 }
 
+/// Fork: like [`connect`], but never blocks longer than `timeout` (a firewall or antivirus
+/// that silently drops loopback packets made the plain connect hang for ~21 s per try on
+/// Windows) and says which port it tried.
+pub fn connect_timeout(
+    socket_path: &str,
+    timeout: std::time::Duration,
+) -> Result<(SocketSender, EventSocket), std::io::Error> {
+    #[cfg(unix)]
+    {
+        let _ = timeout;
+        connect(socket_path)
+    }
+
+    #[cfg(windows)]
+    {
+        let port = socket_path_to_port(socket_path);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        log::info!("Connecting to hopp_core at {addr} (timeout {timeout:?})");
+        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_nodelay(true).ok();
+        stream.set_read_timeout(None)?;
+        log::info!("Connected to hopp_core at {addr}");
+        build_pair(stream)
+    }
+}
+
 /// Create a socket and wait for a client to connect (server side).
 pub fn listen(socket_path: &str) -> Result<(SocketSender, EventSocket), std::io::Error> {
     log::info!("Creating socket at {socket_path}");
@@ -509,8 +535,11 @@ pub fn listen(socket_path: &str) -> Result<(SocketSender, EventSocket), std::io:
             )
         })?;
 
-        // Store just the port number in the file
-        fs::write(socket_path, port.to_string())?;
+        // Store just the port number in the file. Fork: write-then-rename so the client
+        // never reads a half-written (empty) file and falls back to the hashed port.
+        let tmp_path = format!("{socket_path}.tmp");
+        fs::write(&tmp_path, port.to_string())?;
+        fs::rename(&tmp_path, socket_path)?;
 
         log::info!("Listening on port {port}, waiting for client");
         listener.set_nonblocking(true)?;
