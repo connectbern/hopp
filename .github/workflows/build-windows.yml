@@ -10,6 +10,11 @@ on:
         required: false
         default: ""
         type: string
+      build_label:
+        description: "Fork build label baked into the app (e.g. chagai.6); shown in uploaded logs."
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build-windows:
@@ -23,6 +28,10 @@ jobs:
       VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
       VITE_BOTTOM_ARROW: "true"
       VITE_OS: "windows"
+      # Fork feature 11: where the app sends its own logs. Repository secret, never in git;
+      # empty = the build sends nothing.
+      HOPP_LOG_UPLOAD_URL: ${{ secrets.HOPP_LOG_UPLOAD_URL }}
+      HOPP_FORK_BUILD: ${{ github.event.inputs.build_label }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

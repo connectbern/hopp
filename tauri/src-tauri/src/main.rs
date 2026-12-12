@@ -1504,6 +1504,12 @@ fn main() {
                         log::error!("Main window not found");
                     }
                 }
+                /*
+                 * Fork: on Windows a second launch used to do nothing, so starting Hopp while
+                 * it already ran (autostart, or a window hidden earlier) showed no window at all.
+                 */
+                #[cfg(not(target_os = "macos"))]
+                hopp::show_main_window(app);
             },
         ));
     }
@@ -1545,6 +1551,15 @@ fn main() {
                 .build(),
         )
         .setup(move |app| {
+            /*
+             * Fork feature 11: start the log uploader before anything that can block or
+             * panic, and before hopp.log is emptied below (the previous run is kept and sent).
+             */
+            if let Ok(dir) = app.path().app_log_dir() {
+                hopp::log_upload::init(dir);
+                hopp::log_upload::set_app_handle(app.handle().clone());
+            }
+
             /* Create the app_data_dir if it doesn't exist. */
             let app_data_dir = app
                 .path()
@@ -1629,6 +1644,12 @@ fn main() {
             let menu = MenuBuilder::new(app).items(&[&quit]).build()?;
 
             setup_tray_icon(app, &menu, location_set_setup.clone(), tray_clicked.clone())?;
+
+            /* Fork: Windows gets a tray icon too (Open Hopp / Send logs / Quit). */
+            #[cfg(target_os = "windows")]
+            if let Err(e) = hopp::setup_windows_tray(app) {
+                log::error!("setup_windows_tray: {e:?}");
+            }
 
             /* Clear app logs in the beginning of a session. */
             let dir = app.path().app_log_dir();

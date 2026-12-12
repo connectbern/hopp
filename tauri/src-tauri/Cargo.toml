@@ -63,6 +63,9 @@ thiserror = "2.0.12"
 sysinfo = "0.35.2"
 tauri-plugin-opener = "2"
 window-vibrancy = "0.6.0"
+# Fork feature 11 (log upload): small blocking HTTPS client + gzip.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+flate2 = "1"
 
 [patch.crates-io]
 tray-icon = { git = "https://github.com/gethopp/tray-icon", branch = "handle_macos_27" }

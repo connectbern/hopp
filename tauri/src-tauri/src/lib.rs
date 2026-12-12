@@ -2,6 +2,7 @@
 pub mod app_activation;
 pub mod app_state;
 pub mod application_catalog;
+pub mod log_upload;
 pub mod permissions;
 #[cfg(target_os = "macos")]
 pub mod sleep_prevention;
@@ -185,6 +186,7 @@ async fn show_stdout(mut receiver: Receiver<CommandEvent>, app_handle: AppHandle
             }
             CommandEvent::Terminated(payload) => {
                 log::error!("show_stdout: Terminated {payload:?}");
+                log_upload::send_now("core-exit", false);
                 match payload.code {
                     Some(code) => {
                         if code == 1 {
@@ -647,6 +649,85 @@ pub fn setup_tray_icon(
             }
         });
     }
+    Ok(())
+}
+
+/// Fork: brings the main window back on screen (un-minimised, bottom right of the primary
+/// display, focused). Used by a second launch and by the Windows tray icon.
+pub fn show_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        log::error!("show_main_window: main window not found");
+        return;
+    };
+    log::info!("show_main_window");
+    let _ = window.unminimize();
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        if let Ok(size) = window.outer_size() {
+            let m = monitor.size();
+            let p = monitor.position();
+            let margin = (20.0 * monitor.scale_factor()) as i32;
+            let bottom = (45.0 * monitor.scale_factor()) as i32 + margin;
+            let x = p.x + (m.width as i32 - size.width as i32 - margin).max(0);
+            let y = p.y + (m.height as i32 - size.height as i32 - bottom).max(0);
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// Fork: tray icon on Windows (upstream has none there): left click opens Hopp; menu
+/// "Open Hopp", "Send logs to Chagai's server", "Quit Hopp".
+#[cfg(target_os = "windows")]
+pub fn setup_windows_tray(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItemBuilder::new("Open Hopp")
+        .id("win_open")
+        .build(app)?;
+    let send = MenuItemBuilder::new("Send logs to Chagai's server")
+        .id("win_send_logs")
+        .enabled(log_upload::enabled())
+        .build(app)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItemBuilder::new("Quit Hopp")
+        .id("win_quit")
+        .build(app)?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&open, &send, &sep, &quit])
+        .build()?;
+    let mut builder = TrayIconBuilder::with_id("hopp-windows")
+        .tooltip("Hopp")
+        .menu(&menu)
+        .show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "win_open" => show_main_window(app),
+            "win_send_logs" => {
+                log::info!("tray: Send logs clicked");
+                log_upload::send_now("manual", true);
+            }
+            "win_quit" => {
+                log::info!("tray: Quit clicked");
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .build(app)?;
     Ok(())
 }
 
