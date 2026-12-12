@@ -640,6 +640,11 @@ fn call_started(
     force_muted: Option<bool>,
 ) -> Result<(), String> {
     log::info!("call_started");
+    /* Fork: send the log 45 s into every call, so the mic diagnostics arrive quickly. */
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(45));
+        hopp::log_upload::send_now("call-start", false);
+    });
     // A call joined by a remote command always starts with mic and camera off.
     let force_muted = force_muted.unwrap_or(false);
     let data = app.state::<Mutex<AppData>>();
@@ -1366,6 +1371,22 @@ fn forward_core_events(events_rx: std_mpsc::Receiver<Message>, app: tauri::AppHa
                 {
                     log::warn!("forward_core_events: failed to show notification: {e:?}");
                 }
+            }
+            Message::MicNotice(text) => {
+                // fork: the microphone sends only silence; tell the person here.
+                log::warn!("forward_core_events: microphone notice: {text}");
+                use tauri_plugin_notification::NotificationExt as _;
+                if let Err(e) = app
+                    .notification()
+                    .builder()
+                    .title("Hopp: nobody can hear you")
+                    .body(text)
+                    .show()
+                {
+                    log::warn!("forward_core_events: failed to show notification: {e:?}");
+                }
+                /* Get this log to the server soon, without waiting for the 15-minute upload. */
+                hopp::log_upload::send_now("mic-silent", false);
             }
             Message::QueryPreferredCamera => {
                 log::info!("forward_core_events: query preferred camera");

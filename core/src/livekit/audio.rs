@@ -70,6 +70,7 @@ impl AudioPublisher {
             sample_rate,
             processor,
             denoiser,
+            track.clone(),
         ));
 
         log::info!("AudioPublisher: audio track published ({}Hz)", sample_rate,);
@@ -105,7 +106,9 @@ async fn process_audio_samples(
     sample_rate: u32,
     processor: SharedProcessor,
     mut denoiser: Option<Denoiser>,
+    track: LocalAudioTrack,
 ) {
+    let mut sent_level = crate::audio::mic_diag::SentLevel::default();
     assert_eq!(
         sample_rate, MIXER_SAMPLE_RATE,
         "Mic capture sample rate must match APM rate"
@@ -148,6 +151,7 @@ async fn process_audio_samples(
         while buffer.len() >= samples_per_unit {
             chunk.copy_from_slice(&buffer[..samples_per_unit]);
             buffer.drain(..samples_per_unit);
+            sent_level.before(&chunk);
             {
                 let mut p = processor.lock();
                 let _ = p.process_stream(&mut chunk, sample_rate as i32, AUDIO_NUM_CHANNELS as i32);
@@ -155,6 +159,7 @@ async fn process_audio_samples(
             if let Some(ref mut denoiser) = denoiser {
                 denoiser.process(&mut chunk);
             }
+            sent_level.after(&chunk, track.is_muted());
             capture_frame(&audio_source, &chunk, samples_per_unit, sample_rate).await;
         }
     }

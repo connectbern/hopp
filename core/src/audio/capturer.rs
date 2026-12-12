@@ -273,6 +273,26 @@ impl Capturer {
         };
         self.sample_tx = Some(sample_tx.clone());
 
+        /* Fork feature 13: say which microphone is used and with which format. */
+        {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            #[allow(deprecated)]
+            let default_name = cpal::default_host()
+                .default_input_device()
+                .and_then(|d| d.name().ok());
+            let names: Vec<&str> = self
+                .available_devices
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect();
+            log::info!(
+                "mic_diag: start_capture requested={device_name:?} using={:?} fell_back={fell_back_to_default} \
+                 windows_default={default_name:?} format={actual_sample_rate}Hz {num_channels}ch; {} inputs: {names:?}",
+                self.active_device_name,
+                names.len()
+            );
+        }
+
         let socket_for_level = self.socket.clone();
         let proxy_for_thread = self.proxy.clone();
 
@@ -291,6 +311,8 @@ impl Capturer {
             let in_samples_per_frame = actual_sample_rate / SAMPLES_DIVIDER;
             let samples_needed = in_samples_per_frame as usize * num_channels;
             let mut scratch_i16: Vec<i16> = Vec::with_capacity(samples_needed);
+            let mut diag = super::mic_diag::MicDiag::new(num_channels, actual_sample_rate);
+            let mut one_channel: Vec<i16> = Vec::with_capacity(in_samples_per_frame as usize);
 
             loop {
                 if stop_flag.load(Ordering::Relaxed) {
@@ -314,10 +336,32 @@ impl Capturer {
                     break;
                 }
 
+                if let Some(super::mic_diag::Verdict::PureSilence) = diag.observe(&scratch_i16) {
+                    let _ = socket_for_level.send(socket_lib::Message::MicNotice(
+                        "Your microphone sends only silence, so nobody can hear you. On Windows: \
+                         Settings > Privacy & security > Microphone > turn on 'Microphone access' and \
+                         'Let desktop apps access your microphone'. Also check the mute key."
+                            .to_string(),
+                    ));
+                }
+
+                /* A phase-inverted two-channel array cancels out when mixed: send one channel. */
+                let (input, channels): (&[i16], u32) = match diag.single_channel() {
+                    Some(c) => {
+                        super::mic_diag::pick_channel(
+                            &scratch_i16,
+                            num_channels,
+                            c,
+                            &mut one_channel,
+                        );
+                        (one_channel.as_slice(), 1)
+                    }
+                    None => (scratch_i16.as_slice(), actual_channels.get() as u32),
+                };
                 let output = resampler.remix_and_resample(
-                    &scratch_i16,
+                    input,
                     in_samples_per_frame,
-                    actual_channels.get() as u32,
+                    channels,
                     actual_sample_rate,
                     TARGET_CHANNELS as u32,
                     TARGET_SAMPLE_RATE,

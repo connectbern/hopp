@@ -478,8 +478,74 @@ fn status_report(reason: &str) -> String {
             ));
         }
     }
+    s.push_str(&windows_mic_privacy());
     s.push_str(&windows_crash_events());
     s
+}
+
+/// Windows microphone privacy switches ("Microphone access", "Let desktop apps access your
+/// microphone", group policy) and whether Windows has recorded Hopp using the microphone.
+#[cfg(target_os = "windows")]
+fn windows_mic_privacy() -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    let query = |args: &[&str]| -> String {
+        match std::process::Command::new("reg")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => format!("reg failed: {e}"),
+        }
+    };
+    let value = |key: String, name: &str| -> String {
+        let out = query(&["query", &key, "/v", name]);
+        out.lines()
+            .find(|l| l.contains("REG_"))
+            .map(|l| l.split_whitespace().last().unwrap_or("?").to_string())
+            .unwrap_or_else(|| "(not set)".into())
+    };
+    let mut s = String::from("microphone privacy:\n");
+    s.push_str(&format!(
+        "  machine 'Microphone access' (HKLM) = {}\n",
+        value(format!(r"HKLM\SOFTWARE\{}", &BASE[9..]), "Value")
+    ));
+    s.push_str(&format!(
+        "  user 'Microphone access' (HKCU) = {}\n",
+        value(format!(r"HKCU\{BASE}"), "Value")
+    ));
+    s.push_str(&format!(
+        "  'Let desktop apps access your microphone' (HKCU NonPackaged) = {}\n",
+        value(format!(r"HKCU\{BASE}\NonPackaged"), "Value")
+    ));
+    s.push_str(&format!(
+        "  group policy LetAppsAccessMicrophone = {}\n",
+        value(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy".to_string(),
+            "LetAppsAccessMicrophone"
+        )
+    ));
+    let listing = query(&["query", &format!(r"HKCU\{BASE}\NonPackaged")]);
+    for key in listing
+        .lines()
+        .filter(|l| l.to_lowercase().contains("hopp"))
+    {
+        let key = key.trim();
+        s.push_str(&format!(
+            "  used by {}: last start {} last stop {}\n",
+            key.rsplit('\\').next().unwrap_or(key),
+            value(key.to_string(), "LastUsedTimeStart"),
+            value(key.to_string(), "LastUsedTimeStop")
+        ));
+    }
+    s
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_mic_privacy() -> String {
+    String::new()
 }
 
 fn is_child_of_hopp(sys: &sysinfo::System, p: &sysinfo::Process) -> bool {

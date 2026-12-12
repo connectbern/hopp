@@ -253,6 +253,9 @@ pub enum Message {
     /// fork: remote control of this machine is blocked right now (lock screen,
     /// administrator prompt or window). Plain-language text for a notification.
     RemoteInputNotice(String),
+    /// fork: the microphone delivers only silence (Windows privacy setting / mute).
+    /// Plain-language text for a notification.
+    MicNotice(String),
     ControllerDrawPersistChanged(bool),
     SharerDrawPersistChanged(bool),
     LastModeChanged(StoredMode),
